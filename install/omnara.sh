@@ -710,6 +710,12 @@ if ! grep -q '__omnara-compat' "${APP_DIR}/gateway.nginx.conf"; then
         print ""
         print "    location / {"
         print "        proxy_set_header Accept-Encoding \"\";"
+        # HTML-Cache-Validatoren entfernen: sonst liefert web/nginx bei
+        # vorhandenem ETag im Browser-Cache 304 (ohne injizierten Shim).
+        print "        proxy_set_header If-None-Match \"\";"
+        print "        proxy_set_header If-Modified-Since \"\";"
+        print "        proxy_hide_header ETag;"
+        print "        proxy_hide_header Last-Modified;"
         print "        sub_filter_once on;"
         print "        sub_filter '\''</head>'\'' '\''<script src=\"/__omnara-compat.js\"></script></head>'\'';"
     }
