@@ -30,6 +30,15 @@
 #  http://-Public-URL); OMNARA_PUBLIC_URL wird automatisch auf
 #  http://<CT-IP>:<PORT> gesetzt und bei --update (DHCP-Wechsel) nachgezogen.
 #
+#  Admin-Auto-Anlage: Nach dem Start legt der Installer über die Auth-API ein
+#  verifiziertes Admin-Konto an (Signup -> Console-Mail-Link aus den API-Logs
+#  -> E-Mail-Verifizierung mit Passwort -> Login-Test). E-Mail + Passwort
+#  stehen am Ende groß in der Summary und root-only in
+#  /opt/omnara/admin-credentials.txt (chmod 600). Default-E-Mail ist
+#  admin@omnara.local; das Passwort wird zufällig generiert (omnara-Policy:
+#  >=12 Zeichen, Klein/Groß/Zahl/Sonderzeichen). --admin-email /
+#  --admin-password überschreiben beides. --update lässt die Datei unverändert.
+#
 #  Installation (auf dem Proxmox-Host als root):
 #    bash -c "$(wget --no-cache --no-cookies --header="Cache-Control: no-cache" -qLO - https://raw.githubusercontent.com/HatchetMan111/OmnaraServer/main/install/omnara.sh)"
 #
@@ -46,7 +55,7 @@
 set -Eeuo pipefail
 
 # ── Defaults ────────────────────────────────────────────────────────────────
-INSTALLER_VERSION="1.0.0"
+INSTALLER_VERSION="1.1.0"
 APP_NAME="omnara"
 UPSTREAM_OWNER="omnara-ai"
 UPSTREAM_REPO="omnara"
@@ -77,6 +86,8 @@ PORT_GIVEN=false
 PUBLIC_URL="${PUBLIC_URL:-}" # z. B. https://omnara.example.com; leer = automatisch CT-IP
 PUBLIC_URL_GIVEN=false
 [[ -n "${PUBLIC_URL:-}" ]] && PUBLIC_URL_GIVEN=true
+ADMIN_EMAIL="${ADMIN_EMAIL:-admin@omnara.local}"  # Login-E-Mail des automatisch angelegten Admin-Kontos
+ADMIN_PASSWORD="${ADMIN_PASSWORD:-}"              # leer = automatisch generiert (Omnara-Policy)
 FORCE_RECREATE=false
 UPDATE=false
 UNINSTALL=false
@@ -174,6 +185,8 @@ parse_args() {
             --port)         UI_PORT="${args[$((i+1))]:-}"; PORT_GIVEN=true; i=$((i+2)) ;;
             --version|--release) OMNARA_RELEASE="${args[$((i+1))]:-}"; i=$((i+2)) ;;
             --public-url)   PUBLIC_URL="${args[$((i+1))]:-}"; PUBLIC_URL_GIVEN=true; i=$((i+2)) ;;
+            --admin-email)  ADMIN_EMAIL="${args[$((i+1))]:-}"; i=$((i+2)) ;;
+            --admin-password) ADMIN_PASSWORD="${args[$((i+1))]:-}"; i=$((i+2)) ;;
             --force)        FORCE_RECREATE=true; i=$((i+1)) ;;
             --yes|-y)       ASSUME_YES=true; i=$((i+1)) ;;
             --non-interactive) NON_INTERACTIVE=1; i=$((i+1)) ;;
@@ -219,6 +232,29 @@ parse_args() {
             die "Ungültige --public-url: '${PUBLIC_URL}' (Origin erwartet, z. B. https://omnara.example.com)"
         fi
     fi
+    if ! [[ "$ADMIN_EMAIL" =~ ^[A-Za-z0-9._%+-]+@[A-Za-z0-9.-]+\.[A-Za-z]{2,}$ ]]; then
+        die "Ungültige --admin-email: '${ADMIN_EMAIL}' (z. B. admin@example.org)"
+    fi
+    if [[ -n "$ADMIN_PASSWORD" ]]; then
+        if ! [[ "$ADMIN_PASSWORD" =~ ^[A-Za-z0-9!@#%_+=.,:@-]+$ ]]; then
+            die "Ungültiges --admin-password: erlaubt sind Buchstaben, Zahlen und !@#%_+=.,:@- (keine Leerzeichen/Anführungszeichen)."
+        fi
+        if (( ${#ADMIN_PASSWORD} < 12 )); then
+            die "Ungültiges --admin-password: mindestens 12 Zeichen (Omnara-Policy)."
+        fi
+        local has_lower=false has_upper=false has_digit=false has_symbol=false
+        if [[ "$ADMIN_PASSWORD" =~ [a-z] ]]; then has_lower=true; fi
+        if [[ "$ADMIN_PASSWORD" =~ [A-Z] ]]; then has_upper=true; fi
+        if [[ "$ADMIN_PASSWORD" =~ [0-9] ]]; then has_digit=true; fi
+        if [[ "$ADMIN_PASSWORD" =~ [^A-Za-z0-9] ]]; then has_symbol=true; fi
+        if ! $has_lower || ! $has_upper || ! $has_digit || ! $has_symbol; then
+            die "Ungültiges --admin-password: braucht Klein- und Großbuchstaben, Zahl und Sonderzeichen (Omnara-Policy)."
+        fi
+        local email_lower="${ADMIN_EMAIL,,}" pw_lower="${ADMIN_PASSWORD,,}"
+        if [[ "$pw_lower" == *"$email_lower"* ]]; then
+            die "Ungültiges --admin-password: darf die E-Mail-Adresse nicht enthalten (Omnara-Policy)."
+        fi
+    fi
 }
 
 print_help() {
@@ -245,6 +281,10 @@ Optionen (hinter dem schließenden Anführungszeichen anhängen, z. B. ... " --i
   --version V         Omnara-Release-Pin überschreiben (Default: ${OMNARA_RELEASE}; Tag cluster-V)
   --public-url URL    Öffentliche URL (Origin, z. B. https://omnara.example.com);
                       Default: automatisch http://<CT-IP>:<PORT> (bei --update nachgezogen)
+  --admin-email MAIL  Login-E-Mail des automatisch angelegten Admin-Kontos
+                      (Default: admin@omnara.local)
+  --admin-password PW Passwort dafür (Default: zufällig generiert; Omnara-Policy:
+                      >=12 Zeichen, Klein/Groß/Zahl/Sonderzeichen, nicht die E-Mail)
   --force             Vorhandenen Container mit gleichem Hostname löschen und neu anlegen
   --yes / -y          Rückfragen überspringen
   --non-interactive   Keine Rückfragen (Defaults + Umgebungsvariablen)
@@ -254,10 +294,12 @@ Optionen (hinter dem schließenden Anführungszeichen anhängen, z. B. ... " --i
   --debug             Vollständiges bash -x-Trace
 
 Umgebungsvariablen: CTID CPU RAM DISK SWAP BRIDGE STATIC_IP GATEWAY STORAGE
-                    CT_PASSWORD SSHKEY PORT PUBLIC_URL
+                    CT_PASSWORD SSHKEY PORT PUBLIC_URL ADMIN_EMAIL ADMIN_PASSWORD
 
-Erst-Setup: nach der Installation <URL> öffnen, registrieren und den
-Verifizierungs-Link aus den API-Logs holen (Kommando in der Summary).
+Erst-Setup: der Installer legt am Ende automatisch ein verifiziertes Admin-Konto
+an und zeigt E-Mail + Passwort in der Summary (Anmeldung unter <URL>, danach
+Organisation anlegen). Weitere Nutzer können sich per 'Sign up' registrieren;
+der Verifizierungs-Link erscheint im Console-Mail-Log der API.
 EOF
 }
 
@@ -268,6 +310,20 @@ host_arch() {
         aarch64|arm64) echo "arm64" ;;
         *)             echo "" ;;
     esac
+}
+
+gen_admin_password() {
+    local pw="" i
+    for i in $(seq 1 20); do
+        pw=$(openssl rand -base64 48 2>/dev/null | tr -dc 'A-Za-z0-9!@#%_+=.,-' | cut -c1-24 || true)
+        if (( ${#pw} >= 16 )) \
+           && [[ "$pw" =~ [a-z] ]] && [[ "$pw" =~ [A-Z] ]] \
+           && [[ "$pw" =~ [0-9] ]] && [[ "$pw" =~ [^A-Za-z0-9] ]]; then
+            printf '%s' "$pw"
+            return 0
+        fi
+    done
+    return 1
 }
 
 find_free_id() {
@@ -538,6 +594,8 @@ UPSTREAM_OWNER="${UPSTREAM_OWNER:-omnara-ai}"
 UPSTREAM_REPO="${UPSTREAM_REPO:-omnara}"
 ACTION="${ACTION:-install}"
 PUBLIC_URL_GIVEN="${PUBLIC_URL_GIVEN:-0}"
+ADMIN_EMAIL="${ADMIN_EMAIL:-admin@omnara.local}"
+ADMIN_PASSWORD="${ADMIN_PASSWORD:-}"
 COMPOSE_PROJECT="omnara"
 TAG="cluster-${OMNARA_RELEASE}"
 
@@ -770,6 +828,95 @@ dotenv_set() {
     mv -f "$tmp" .env
 }
 
+# Legt ein verifiziertes Admin-Konto über die öffentliche Auth-API an:
+# Signup → Console-Mail-Link (Token) aus den API-Logs → E-Mail-Verifizierung
+# mit Passwort → Login-Test. Schreibt die Zugangsdaten nach
+# ${APP_DIR}/admin-credentials.txt (chmod 600); vorhandene Datei bleibt bei
+# --update unangetastet.
+provision_admin_account() {
+    local cred_file="${APP_DIR}/admin-credentials.txt"
+    local admin_email="${ADMIN_EMAIL:-admin@omnara.local}"
+    local admin_password="${ADMIN_PASSWORD:-}"
+    local public_url admin_host api signup_code verify_code login_code tries block token
+    local signup_out="/tmp/omnara-admin-signup.out"
+    local verify_out="/tmp/omnara-admin-verify.out"
+
+    if [[ -f "$cred_file" ]]; then
+        echo "    Admin-Zugang bereits vorhanden (${cred_file}) – bleibt unverändert"
+        return 0
+    fi
+    if [[ -z "$admin_password" ]]; then
+        warn "ADMIN_PASSWORD fehlt – kein Admin-Konto angelegt."
+        return 1
+    fi
+    public_url="$(dotenv_get OMNARA_PUBLIC_URL)"
+    [[ -n "$public_url" ]] || public_url="${PUBLIC_URL}"
+    admin_host="${public_url#*://}"
+    admin_host="${admin_host%%/*}"
+    api="http://127.0.0.1:${UI_PORT}"
+
+    echo ">>> Admin-Konto anlegen (${admin_email}) ..."
+    signup_code="$(curl -sS -o "$signup_out" -w '%{http_code}' \
+        -X POST "${api}/api/auth/signup" \
+        -H "Host: ${admin_host}" -H "Origin: ${public_url}" \
+        -H 'Content-Type: application/json' \
+        --data "{\"email\":\"${admin_email}\"}" || true)"
+    if [[ "${signup_code}" != "202" ]]; then
+        warn "Signup-API antwortete mit HTTP ${signup_code:-?} ($(cat "$signup_out" 2>/dev/null || true))"
+        return 1
+    fi
+
+    token=""
+    for tries in $(seq 1 30); do
+        block="$(compose logs --no-color api 2>&1 | awk -v target="To: ${admin_email}" '
+            /--- Omnara auth email ---/ { inblock=1; matchto=0; buf=""; next }
+            /--- end Omnara auth email ---/ {
+                if (inblock && matchto && buf ~ /verify-email#token=/) last=buf;
+                inblock=0; next
+            }
+            inblock && index($0, target) { matchto=1 }
+            inblock { buf = buf "\n" $0 }
+            END { if (last != "") print last }
+        ' 2>/dev/null || true)"
+        token="$(printf '%s\n' "$block" | grep -oE 'verify-email#token=[a-f0-9]+' | tail -n1 | cut -d= -f2 || true)"
+        if [[ -n "$token" ]]; then
+            break
+        fi
+        sleep 1
+    done
+    if [[ -z "$token" ]]; then
+        warn "Kein Verifizierungs-Token in den API-Logs gefunden (E-Mail evtl. schon registriert?)."
+        return 1
+    fi
+
+    verify_code="$(curl -sS -o "$verify_out" -w '%{http_code}' \
+        -X POST "${api}/api/auth/email/verify" \
+        -H "Host: ${admin_host}" -H "Origin: ${public_url}" \
+        -H 'Content-Type: application/json' \
+        --data "{\"token\":\"${token}\",\"password\":\"${admin_password}\",\"display_name\":\"Administrator\"}" || true)"
+    if [[ "${verify_code}" != "200" ]]; then
+        warn "E-Mail-Verifizierung fehlgeschlagen (HTTP ${verify_code:-?}: $(cat "$verify_out" 2>/dev/null || true))"
+        return 1
+    fi
+
+    login_code="$(curl -sS -o /dev/null -w '%{http_code}' \
+        -X POST "${api}/api/auth/login" \
+        -H "Host: ${admin_host}" -H "Origin: ${public_url}" \
+        -H 'Content-Type: application/json' \
+        --data "{\"email\":\"${admin_email}\",\"password\":\"${admin_password}\"}" || true)"
+    if [[ "${login_code}" != "200" ]]; then
+        warn "Login-Test mit dem Admin-Konto fehlgeschlagen (HTTP ${login_code:-?})."
+        return 1
+    fi
+
+    ( umask 077; printf 'OMNARA_ADMIN_EMAIL=%s\nOMNARA_ADMIN_PASSWORD=%s\n' \
+        "$admin_email" "$admin_password" > "$cred_file" )
+    chmod 600 "$cred_file" 2>/dev/null || true
+    rm -f "$signup_out" "$verify_out"
+    ok "Admin-Konto angelegt und Login getestet: ${admin_email}"
+    return 0
+}
+
 echo ">>> .env erzeugen / aktualisieren (Secrets bleiben bei Update erhalten) ..."
 fresh_env=0
 if [[ ! -f .env ]]; then
@@ -907,6 +1054,13 @@ done
 [[ "${ui_ok}" -eq 1 ]] || die "Web-UI antwortet nicht (letzter HTTP-Code: ${code:-keiner}).\n  Debug: docker compose -f ${APP_DIR}/compose.yaml -f ${APP_DIR}/compose.installer.yaml --project-directory ${APP_DIR} -p omnara --profile app ps -a\n         docker compose -f ${APP_DIR}/compose.yaml -f ${APP_DIR}/compose.installer.yaml --project-directory ${APP_DIR} -p omnara --profile app logs --tail 60 web gateway"
 ok "Web-UI antwortet (HTTP ${code})"
 
+if ! provision_admin_account; then
+    if [[ "${ACTION}" == "install" ]]; then
+        die "Admin-Konto konnte nicht angelegt werden – bitte API-Logs prüfen:\n  docker compose -f ${APP_DIR}/compose.yaml -f ${APP_DIR}/compose.installer.yaml --project-directory ${APP_DIR} -p omnara --profile app logs --tail 80 api"
+    fi
+    warn "Admin-Konto nicht automatisch angelegt – bestehende Zugänge bleiben nutzbar."
+fi
+
 rm -f /tmp/omnara-healthz.out
 
 echo ">>> Setup abgeschlossen (${ACTION})."
@@ -933,6 +1087,8 @@ run_inner_setup() {
         UI_PORT="$UI_PORT" \
         PUBLIC_URL="$PUBLIC_URL" \
         PUBLIC_URL_GIVEN="$public_given_flag" \
+        ADMIN_EMAIL="$ADMIN_EMAIL" \
+        ADMIN_PASSWORD="$ADMIN_PASSWORD" \
         HOST_DNS="$host_dns" \
         ACTION="$action" \
         bash -c 'set -o pipefail; bash /root/setup-inner.sh 2>&1 | tee /var/log/omnara-setup.log'
@@ -1021,11 +1177,20 @@ print_summary() {
     env_release=$(pct exec "$CT_ID" -- sed -n 's/^OMNARA_RELEASE=//p' "$APP_DIR/.env" 2>/dev/null \
                  | head -1 | tr -d "'\"" || true)
     [[ -z "$env_release" ]] && env_release="$OMNARA_RELEASE"
+    local admin_email="" admin_password=""
+    admin_email=$(pct exec "$CT_ID" -- sed -n 's/^OMNARA_ADMIN_EMAIL=//p' "$APP_DIR/admin-credentials.txt" 2>/dev/null \
+                  | head -1 | tr -d "'\"" || true)
+    admin_password=$(pct exec "$CT_ID" -- sed -n 's/^OMNARA_ADMIN_PASSWORD=//p' "$APP_DIR/admin-credentials.txt" 2>/dev/null \
+                     | head -1 | tr -d "'\"" || true)
 
     echo ""
     echo -e "  ${GREEN}${BOLD}════════════════════════════════════════════════════════════${NC}"
     echo -e "  ${GREEN}  🌐 Web-UI:    ${public_url}${NC}"
     echo -e "  ${GREEN}  💻 LAN-URL:   http://${ct_ip}:${UI_PORT}${NC}"
+    if [[ -n "$admin_email" && -n "$admin_password" ]]; then
+        echo -e "  ${GREEN}  👤 Login:     ${admin_email}${NC}"
+        echo -e "  ${GREEN}  🔐 Passwort:  ${admin_password}${NC}"
+    fi
     echo -e "  ${GREEN}  🐚 Terminal:  pct enter ${CT_ID}${NC}"
     if [[ -n "$CT_PASSWORD" ]]; then
         echo -e "  ${GREEN}  🔑 Root-PW:   ${CT_PASSWORD}${NC}"
@@ -1036,15 +1201,28 @@ print_summary() {
     echo -e "  ${GREEN}${BOLD}════════════════════════════════════════════════════════════${NC}"
     echo ""
     echo -e "  ${CYAN}Erste Schritte:${NC}"
-    echo "  1. ${public_url} im Browser öffnen und 'Sign up' wählen (E-Mail + Passwort)."
-    echo "  2. Verifizierungs-Link aus den API-Logs holen (Console-Mail-Driver):"
-    echo "     pct exec ${CT_ID} -- docker compose -f ${APP_DIR}/compose.yaml -f ${APP_DIR}/compose.installer.yaml -p omnara --profile app logs api | grep -A8 'Omnara auth email'"
-    echo "     (oder live: pct exec ${CT_ID} -- docker compose -f ${APP_DIR}/compose.yaml -f ${APP_DIR}/compose.installer.yaml -p omnara --profile app logs -f api)"
-    echo "  3. In der Konsole: Model Provider + Modelle anlegen (eigene Keys:"
-    echo "     OpenAI/Anthropic/OpenRouter/Ollama), unter Machines den Daemon"
-    echo "     verbinden (omnarad) bzw. Sandbox-Pool nutzen, beides mit dem Projekt teilen."
-    echo "  4. CLI (Node 22+): npx omnara config --api-url ${public_url}/api/v1 --issuer-url ${public_url}"
-    echo "                     npx omnara login"
+    if [[ -n "$admin_email" && -n "$admin_password" ]]; then
+        echo "  1. ${public_url} im Browser öffnen und mit den Login-Daten oben anmelden"
+        echo "     (E-Mail + Passwort) – danach in der Onboarding-Konsole eine Organisation anlegen."
+        echo "  2. Weitere Nutzer können sich per 'Sign up' registrieren; der Verifizierungs-Link"
+        echo "     steht im Console-Mail-Log der API:"
+        echo "     pct exec ${CT_ID} -- docker compose -f ${APP_DIR}/compose.yaml -f ${APP_DIR}/compose.installer.yaml -p omnara --profile app logs api | grep -A8 'Omnara auth email'"
+        echo "  3. In der Konsole: Model Provider + Modelle anlegen (eigene Keys:"
+        echo "     OpenAI/Anthropic/OpenRouter/Ollama), unter Machines den Daemon"
+        echo "     verbinden (omnarad) bzw. Sandbox-Pool nutzen, beides mit dem Projekt teilen."
+        echo "  4. CLI (Node 22+): npx omnara config --api-url ${public_url}/api/v1 --issuer-url ${public_url}"
+        echo "                     npx omnara login"
+    else
+        echo "  1. ${public_url} im Browser öffnen und 'Sign up' wählen (E-Mail + Passwort)."
+        echo "  2. Verifizierungs-Link aus den API-Logs holen (Console-Mail-Driver):"
+        echo "     pct exec ${CT_ID} -- docker compose -f ${APP_DIR}/compose.yaml -f ${APP_DIR}/compose.installer.yaml -p omnara --profile app logs api | grep -A8 'Omnara auth email'"
+        echo "     (oder live: pct exec ${CT_ID} -- docker compose -f ${APP_DIR}/compose.yaml -f ${APP_DIR}/compose.installer.yaml -p omnara --profile app logs -f api)"
+        echo "  3. In der Konsole: Model Provider + Modelle anlegen (eigene Keys:"
+        echo "     OpenAI/Anthropic/OpenRouter/Ollama), unter Machines den Daemon"
+        echo "     verbinden (omnarad) bzw. Sandbox-Pool nutzen, beides mit dem Projekt teilen."
+        echo "  4. CLI (Node 22+): npx omnara config --api-url ${public_url}/api/v1 --issuer-url ${public_url}"
+        echo "                     npx omnara login"
+    fi
     echo ""
     echo -e "  ${CYAN}Nützliche Befehle (exakt kopierbar):${NC}"
     echo "  Status:     ${ONE_LINER} --status"
@@ -1058,6 +1236,10 @@ print_summary() {
     warn "Material in ${APP_DIR}/.env (chmod 600). Für Internet-Exposition: HTTPS-Domain"
     warn "per --public-url setzen, SMTP statt Console in .env konfigurieren (siehe"
     warn "docs/self-hosting/configuration.mdx) und OMNARA_ALLOW_INSECURE_DEV_DEFAULTS entfernen."
+    if [[ -n "$admin_email" ]]; then
+        warn "Admin-Zugang liegt root-only in ${APP_DIR}/admin-credentials.txt (chmod 600)."
+        warn "Passwort nach dem Erst-Login in der UI ändern, falls gewünscht."
+    fi
     warn "Daten liegen in Docker-Volumes – --update erhält sie, pct destroy löscht sie."
     if [[ "$CT_IP" == "dhcp" ]]; then
         warn "CT hat DHCP – empfohlen: DHCP-Reservierung im Router (stabile IP)."
@@ -1236,6 +1418,13 @@ do_status() {
     printf '  IP         : %s\n' "${CT_IP_ADDR:-unbekannt}"
     printf '  URL        : %s\n' "${env_public:-http://${CT_IP_ADDR:-<ip>}:${UI_PORT}}"
 
+    local admin_email=""
+    admin_email=$(pct exec "$ct_id" -- sed -n 's/^OMNARA_ADMIN_EMAIL=//p' "$APP_DIR/admin-credentials.txt" 2>/dev/null \
+                  | head -1 | tr -d "'\"" || true)
+    if [[ -n "$admin_email" ]]; then
+        printf '  Admin      : %s (Passwort in %s/admin-credentials.txt)\n' "$admin_email" "$APP_DIR"
+    fi
+
     if pct exec "$ct_id" -- systemctl is-active --quiet omnara 2>/dev/null; then
         ok "Service:   omnara läuft (systemctl is-active)"
     else
@@ -1273,6 +1462,9 @@ do_status() {
 
 # ── Main ───────────────────────────────────────────────────────────────────
 parse_args "$@"
+if ! $UNINSTALL && ! $STATUS_CHECK && [[ -z "$ADMIN_PASSWORD" ]]; then
+    ADMIN_PASSWORD=$(gen_admin_password) || die "Admin-Passwort konnte nicht generiert werden (openssl fehlt?) – bitte --admin-password setzen."
+fi
 TMP_DIR=$(mktemp -d)
 
 if $UNINSTALL; then

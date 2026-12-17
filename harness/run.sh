@@ -338,11 +338,12 @@ cat > "$MK/mock-curl" <<'EOF'
 # curl-Mock: Health-/HTTP-Checks → 200/000/502; Downloads → Stub-Dateien
 set -u
 HS="${HARNESS_STATE:?}"
-url=""; outfile=""; writeout=""; fail=0
+url=""; outfile=""; writeout=""; fail=0; data=""
 prev=""
 for a in "$@"; do
     if [[ "$prev" == "-o" ]]; then outfile="$a"; fi
     if [[ "$prev" == "-w" ]]; then writeout="$a"; fi
+    if [[ "$prev" == "--data" || "$prev" == "--data-raw" ]]; then data="$a"; fi
     case "$a" in
         http://*|https://*) url="$a" ;;
         -f|--fail) fail=1 ;;
@@ -369,11 +370,34 @@ body='<!doctype html><title>Omnara</title>'
 code="200"
 case "$url" in
     */healthz) body='{"status":"ok"}' ;;
+    */api/auth/signup)
+        if [[ -f "$HS/fail_admin_signup" ]]; then
+            code="500"; body='{"error":"signup_failed"}'
+        else
+            code="202"; body='{"status":"ok"}'
+            email=$(printf '%s' "$data" | /bin/sed -n 's/.*"email":"\([^"]*\)".*/\1/p')
+            {
+                echo "--- Omnara auth email ---"
+                echo "To: ${email}"
+                echo "Subject: Verify your Omnara email"
+                echo ""
+                echo "Verify your Omnara email address by opening this link:"
+                echo ""
+                echo "http://10.120.5.42:8000/verify-email#token=abcdef0123456789abcdef0123456789"
+                echo "--- end Omnara auth email ---"
+            } >> "$HS/api_logs.txt"
+        fi ;;
+    */api/auth/email/verify)
+        code="200"; body='{"status":"ok"}'
+        if [[ -f "$HS/fail_admin_verify" ]]; then code="422"; body='{"error":"password_policy"}'; fi ;;
+    */api/auth/login)
+        code="200"; body='{"status":"ok"}'
+        if [[ -f "$HS/fail_admin_login" ]]; then code="401"; body='{"error":"invalid_credentials"}'; fi ;;
 esac
 if [[ "$url" == */healthz && -f "$HS/fail_health" ]]; then code="000"; fi
 if [[ "$url" == */healthz && -f "$HS/fail_health_host" && -z "${MKROOT:-}" ]]; then code="000"; fi
 if [[ "$url" == */healthz && -f "$HS/health_502" ]]; then code="502"; fi
-if [[ "$url" != */healthz && -f "$HS/fail_ui" ]]; then code="000"; fi
+if [[ "$url" != */healthz && "$url" != */api/auth/* && -f "$HS/fail_ui" ]]; then code="000"; fi
 
 if [[ -n "$outfile" && "$outfile" != "/dev/null" ]]; then
     printf '%s' "$body" > "$outfile"
@@ -452,14 +476,18 @@ case "$sub" in
                 fi
                 exit 0 ;;
             logs)
-                echo "--- Omnara auth email ---"
-                echo "To: user@example.com"
-                echo "Subject: Verify your Omnara email"
-                echo ""
-                echo "Verify your Omnara email address by opening this link:"
-                echo ""
-                echo "${OMNARA_PUBLIC_URL:-http://10.120.5.42:8000}/verify-email?token=testtoken123"
-                echo "--- end Omnara auth email ---"
+                if [[ -f "$HS/api_logs.txt" ]]; then
+                    /bin/cat "$HS/api_logs.txt"
+                else
+                    echo "--- Omnara auth email ---"
+                    echo "To: user@example.com"
+                    echo "Subject: Verify your Omnara email"
+                    echo ""
+                    echo "Verify your Omnara email address by opening this link:"
+                    echo ""
+                    echo "http://10.120.5.42:8000/verify-email#token=abcdef0123456789abcdef0123456789"
+                    echo "--- end Omnara auth email ---"
+                fi
                 exit 0 ;;
             *) exit 0 ;;
         esac ;;
@@ -677,6 +705,11 @@ OMNARA_LOG_LEVEL=info
 OMNARA_CUSTOM_KEEP=keepme
 ENVSEED
     chmod 600 "$MK/opt/omnara/.env"
+    cat > "$MK/opt/omnara/admin-credentials.txt" <<'CREDSEED'
+OMNARA_ADMIN_EMAIL=admin@omnara.local
+OMNARA_ADMIN_PASSWORD=SeedPasswort!234
+CREDSEED
+    chmod 600 "$MK/opt/omnara/admin-credentials.txt"
     touch "$MK/etc/systemd/system/omnara.service"
     touch "$HS/omnara_active" "$HS/docker_active" "$HS/stack_up"
 }
@@ -760,6 +793,22 @@ t "--memory ungültig"
 reset_state; run_installer --memory 128; assert_exit 1 "$EC"
 assert_out "Ungültiger RAM-Wert"
 
+t "--admin-email ungültig"
+reset_state; run_installer --admin-email "kein-mail"; assert_exit 1 "$EC"
+assert_out "Ungültige --admin-email"
+
+t "--admin-password zu schwach (Länge/Policy)"
+reset_state; run_installer --admin-password "kurz123"; assert_exit 1 "$EC"
+assert_out "Ungültiges --admin-password"
+
+t "--admin-password ohne Sonderzeichen"
+reset_state; run_installer --admin-password "NurBuchstaben123"; assert_exit 1 "$EC"
+assert_out "braucht Klein- und Großbuchstaben"
+
+t "--admin-password enthält E-Mail"
+reset_state; run_installer --admin-password "Admin@omnara.local1!"; assert_exit 1 "$EC"
+assert_out "darf die E-Mail-Adresse nicht enthalten"
+
 t "\$0-Fallback (bash -c-Muster: Option als \$0)"
 reset_state; run_installer_bash_c "--status"; assert_exit 0 "$EC"
 assert_out "Status Omnara"
@@ -789,6 +838,31 @@ assert_out "http://10.120.5.42:8000"
 assert_out "Omnara auth email"
 assert_out "npx omnara config --api-url http://10.120.5.42:8000/api/v1"
 assert_out "OMNARA_ALLOW_INSECURE_DEV_DEFAULTS=1"
+assert_out "Admin-Konto angelegt und Login getestet: admin@omnara.local"
+assert_out "👤 Login:     admin@omnara.local"
+assert_file "$MK/opt/omnara/admin-credentials.txt"
+assert_mode "$MK/opt/omnara/admin-credentials.txt" 600
+assert_fcontains "$MK/opt/omnara/admin-credentials.txt" "OMNARA_ADMIN_EMAIL=admin@omnara.local"
+assert_fregex "$MK/opt/omnara/admin-credentials.txt" "^OMNARA_ADMIN_PASSWORD=.{12,}$"
+ADMIN_PW=$(/bin/sed -n 's/^OMNARA_ADMIN_PASSWORD=//p' "$MK/opt/omnara/admin-credentials.txt" 2>/dev/null || true)
+if [[ -n "$ADMIN_PW" ]] && /bin/grep -qF -- "🔐 Passwort:  ${ADMIN_PW}" "$CUR_DIR/out.log" 2>/dev/null; then
+    pass "Summary zeigt das generierte Admin-Passwort"
+else
+    fail "Summary zeigt das generierte Admin-Passwort nicht"
+fi
+if [[ ${#ADMIN_PW} -ge 12 && "$ADMIN_PW" =~ [a-z] && "$ADMIN_PW" =~ [A-Z] && "$ADMIN_PW" =~ [0-9] && "$ADMIN_PW" =~ [^A-Za-z0-9] ]]; then
+    pass "Generiertes Admin-Passwort erfüllt Omnara-Policy"
+else
+    fail "Generiertes Admin-Passwort verletzt Omnara-Policy" "len=${#ADMIN_PW}"
+fi
+assert_fnotcontains "$MK/opt/omnara/.env" "OMNARA_ADMIN_PASSWORD"
+assert_fnotcontains "$MK/opt/omnara/.env" "${ADMIN_PW:-__none__}"
+assert_calls "$HS/calls.log" 1 "-X POST http://127.0.0.1:8000/api/auth/signup"
+assert_calls "$HS/calls.log" 1 "-X POST http://127.0.0.1:8000/api/auth/email/verify"
+assert_calls "$HS/calls.log" 1 "-X POST http://127.0.0.1:8000/api/auth/login"
+assert_calls "$HS/calls.log" 3 "Host: 10.120.5.42:8000"
+assert_calls "$HS/calls.log" 3 "Origin: http://10.120.5.42:8000"
+assert_fcontains "$HS/api_logs.txt" "To: admin@omnara.local"
 assert_fcontains "$HS/ct_200.create" "TEMPLATE=local:vztmpl/debian-13-standard_13.6-1_amd64.tar.zst"
 assert_fcontains "$HS/ct_200.create" "--hostname omnara"
 assert_fcontains "$HS/ct_200.create" "--cores 4"
@@ -866,6 +940,17 @@ assert_fcontains "$MK/opt/omnara/.env" "OMNARA_PUBLIC_URL=https://omnara.example
 assert_fcontains "$MK/opt/omnara/.env" "OMNARA_INSTALLER_AUTO_PUBLIC_URL=0"
 assert_out "https://omnara.example.com"
 assert_no_out "OMNARA_PUBLIC_URL (automatisch)"
+
+t "--admin-email/--admin-password überschreiben Zugang"
+reset_state; run_installer --admin-email "chef@example.org" --admin-password 'Omnara!Test2026'
+assert_exit 0 "$EC"
+assert_out "Admin-Konto angelegt und Login getestet: chef@example.org"
+assert_out "👤 Login:     chef@example.org"
+assert_out "🔐 Passwort:  Omnara!Test2026"
+assert_fcontains "$MK/opt/omnara/admin-credentials.txt" "OMNARA_ADMIN_EMAIL=chef@example.org"
+assert_fcontains "$MK/opt/omnara/admin-credentials.txt" "OMNARA_ADMIN_PASSWORD=Omnara!Test2026"
+assert_mode "$MK/opt/omnara/admin-credentials.txt" 600
+assert_fnotcontains "$MK/opt/omnara/.env" "Omnara!Test2026"
 
 t "bestehender CT → Hinweis auf --update/--force"
 seed_installed_ct; run_installer; assert_exit 1 "$EC"
@@ -987,6 +1072,24 @@ reset_state; mkdir -p "$MK/opt/omnara"; echo "fremd" > "$MK/opt/omnara/datei.txt
 run_installer; assert_exit 1 "$EC"
 assert_out "existiert, ist aber kein Git-Checkout"
 
+t "Admin: Signup-Fehler → Install bricht ab"
+reset_state; touch "$HS/fail_admin_signup"; run_installer; assert_exit 1 "$EC"
+assert_out "Signup-API antwortete mit HTTP 500"
+assert_out "Admin-Konto konnte nicht angelegt werden"
+assert_no_file "$MK/opt/omnara/admin-credentials.txt"
+
+t "Admin: Verifizierung fehlgeschlagen → Install bricht ab"
+reset_state; touch "$HS/fail_admin_verify"; run_installer; assert_exit 1 "$EC"
+assert_out "E-Mail-Verifizierung fehlgeschlagen (HTTP 422"
+assert_out "Admin-Konto konnte nicht angelegt werden"
+assert_no_file "$MK/opt/omnara/admin-credentials.txt"
+
+t "Admin: Login-Test fehlgeschlagen → Install bricht ab"
+reset_state; touch "$HS/fail_admin_login"; run_installer; assert_exit 1 "$EC"
+assert_out "Login-Test mit dem Admin-Konto fehlgeschlagen (HTTP 401"
+assert_out "Admin-Konto konnte nicht angelegt werden"
+assert_no_file "$MK/opt/omnara/admin-credentials.txt"
+
 # ══════════════════════════ C. Update ══════════════════════════════════════
 echo "— Update"
 t "Update behält Secrets/.env, zieht IP nach, Port bleibt"
@@ -1008,6 +1111,12 @@ assert_fcontains "$MK/opt/omnara/.env" "OMNARA_PUBLIC_URL=http://10.120.5.99:810
 assert_fcontains "$MK/opt/omnara/.env" "OMNARA_INSTALLER_AUTO_PUBLIC_URL=1"
 assert_fcontains "$MK/opt/omnara/.env" "OMNARA_RELEASE=v0.2.41"
 assert_out "http://10.120.5.99:8100"
+assert_out "Admin-Zugang bereits vorhanden"
+assert_no_out "Admin-Konto angelegt"
+assert_fcontains "$MK/opt/omnara/admin-credentials.txt" "OMNARA_ADMIN_PASSWORD=SeedPasswort!234"
+assert_mode "$MK/opt/omnara/admin-credentials.txt" 600
+assert_fnotcontains "$MK/opt/omnara/.env" "SeedPasswort!234"
+assert_no_calls "$HS/calls.log" "/api/auth/signup"
 n_gw=$(/bin/grep -c 'location = /__omnara-compat.js' "$MK/opt/omnara/gateway.nginx.conf" || true)
 if [[ "$n_gw" == "1" ]]; then pass "Gateway-Patch bleibt bei Update idempotent (1x)"; else fail "Gateway-Patch nicht idempotent" "location-Bloecke: $n_gw"; fi
 
@@ -1055,6 +1164,16 @@ t "Update: Git-Fehler → Abbruch"
 seed_installed_ct; touch "$HS/git_fail"; run_installer --update; assert_exit 1 "$EC"
 assert_out "Git-Tag cluster-v0.2.41 konnte nicht geholt werden"
 
+t "Update: fehlende Credentials-Datei → Admin-Konto wird nachgezogen"
+seed_installed_ct; rm -f "$MK/opt/omnara/admin-credentials.txt"
+run_installer --update; assert_exit 0 "$EC"
+assert_out "Admin-Konto angelegt und Login getestet: admin@omnara.local"
+assert_out "Admin-Zugang"
+assert_file "$MK/opt/omnara/admin-credentials.txt"
+assert_mode "$MK/opt/omnara/admin-credentials.txt" 600
+assert_fcontains "$MK/opt/omnara/.env" "OMNARA_CUSTOM_KEEP=keepme"
+assert_calls "$HS/calls.log" 1 "-X POST http://127.0.0.1:8100/api/auth/signup"
+
 # ══════════════════════════ D. Status ══════════════════════════════════════
 echo "— Status"
 t "Status: laufende Installation"
@@ -1067,6 +1186,7 @@ assert_out "Service:   omnara läuft"
 assert_out "Health:"
 assert_out "HTTP 200"
 assert_out "Release:   v0.2.41"
+assert_out "Admin      : admin@omnara.local"
 
 t "Status: gestoppter Container"
 seed_installed_ct; echo "stopped" > "$HS/ct_200.status"

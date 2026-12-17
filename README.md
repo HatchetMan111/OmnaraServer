@@ -46,10 +46,18 @@ Das Script:
   `sub_filter` einen kleinen same-origin-Shim (`compat.js`; UUID-Bytes weiter aus dem
   CSPRNG-backed `crypto.getRandomValues()`) ins Gateway und liefert ihn über
   `compose.installer.yaml` in den Gateway-Container – die Upstream-Images bleiben unverändert
+- **legt automatisch ein verifiziertes Admin-Konto an** und testet den Login: Signup über die
+  Auth-API → Verifizierungs-Token aus dem Console-Mail-Log der API → E-Mail-Verifizierung mit
+  generiertem Passwort (Omnara-Policy: ≥12 Zeichen, Klein-/Großbuchstabe, Zahl, Sonderzeichen)
+  → Login-Test. E-Mail + Passwort stehen am Ende groß in der Summary und root-only in
+  `/opt/omnara/admin-credentials.txt` (`chmod 600`). Default-E-Mail: `admin@omnara.local`,
+  Passwort zufällig; `--admin-email` / `--admin-password` überschreiben beides. `--update`
+  lässt eine vorhandene Credentials-Datei unverändert (fehlt sie, wird das Konto nachgezogen)
 - verifiziert: Service aktiv, Compose-Services oben, API-Healthcheck `200` auf `/healthz`
   und Web-UI `200` vom Host aus
 
-Am Ende bekommst du die URL: `http://<LXC-IP>:8000`.
+Am Ende bekommst du die URL `http://<LXC-IP>:8000` **plus E-Mail-Adresse und Passwort** für
+den direkten Login.
 
 ### Ressourcen
 
@@ -69,15 +77,27 @@ Disk wächst mit Postgres-Event-Log, RustFS-Blobs und Memory-Dateien.
 ... " --ip 192.168.1.50/24 --gateway 192.168.1.1     # statische IP
 ... " --public-url https://omnara.example.com        # öffentliche URL (Origin)
 ... " --version v0.2.42                              # Release-Pin überschreiben (Tag cluster-V)
+... " --admin-email chef@example.org                 # Login-E-Mail des Admin-Kontos
+... " --admin-password 'Mein!Passwort2026'           # eigenes Admin-Passwort (Omnara-Policy)
 ... " --force                                        # bestehenden CT neu aufsetzen
 ```
 
 Alle Optionen: `--help`. Umgebungsvariablen: `CTID CPU RAM DISK SWAP BRIDGE STATIC_IP GATEWAY
-STORAGE CT_PASSWORD SSHKEY PORT PUBLIC_URL`.
+STORAGE CT_PASSWORD SSHKEY PORT PUBLIC_URL ADMIN_EMAIL ADMIN_PASSWORD`.
+
+Hinweis zum Admin-Passwort: Ohne `--admin-password` generiert der Installer ein zufälliges
+24-Zeichen-Passwort (Buchstaben, Zahlen, `!@#%_+=.,:@-`). Ein eigenes Passwort muss die
+Omnara-Policy erfüllen: mindestens 12 Zeichen, Klein- **und** Großbuchstabe, Zahl,
+Sonderzeichen, darf die E-Mail-Adresse nicht enthalten. Erlaubte Zeichen für
+`--admin-password`: `A-Z a-z 0-9 !@#%_+=.,:@-` (keine Leerzeichen/Anführungszeichen).
 
 ## Erste Schritte nach der Installation
 
-1. **Registrieren:** `http://<CT-IP>:8000` öffnen → *Sign up* (E-Mail + Passwort).
+1. **Anmelden:** `http://<CT-IP>:8000` öffnen und die **E-Mail + das Passwort aus der Summary**
+   (bzw. aus `/opt/omnara/admin-credentials.txt` im CT) eingeben. Danach in der
+   Onboarding-Konsole eine **Organisation** anlegen. Das Admin-Konto ist bereits verifiziert
+   und der Login wurde vom Installer getestet.
+2. **Weitere Nutzer (optional):** Auf der Login-Seite *Sign up* wählen (E-Mail + Passwort).
    E-Mail läuft standardmäßig über den Console-Driver (`OMNARA_EMAIL_DRIVER=console`), daher
    erscheint der Verifizierungs-Link in den API-Logs:
 
@@ -88,11 +108,11 @@ STORAGE CT_PASSWORD SSHKEY PORT PUBLIC_URL`.
 
    Alternativ live mit `logs -f api`. Hinweis: Link- und Host-Prüfung nutzen `OMNARA_PUBLIC_URL`
    – der Browser muss die konfigurierte URL (Default `http://<CT-IP>:8000`) aufrufen.
-2. **Modell-Provider anlegen:** In der Konsole einen Provider + Modelle eintragen und mit dem
+3. **Modell-Provider anlegen:** In der Konsole einen Provider + Modelle eintragen und mit dem
    Projekt teilen (eigene Keys: OpenAI, Anthropic, OpenRouter, Ollama, LiteLLM, …).
-3. **Machine verbinden:** Unter **Machines** den `omnarad`-Daemon auf einem eigenen Rechner
+4. **Machine verbinden:** Unter **Machines** den `omnarad`-Daemon auf einem eigenen Rechner
    verbinden (oder einen Sandbox-Pool nutzen) und für das Projekt freigeben.
-4. **CLI (Node 22+):**
+5. **CLI (Node 22+):**
 
    ```bash
    npx omnara config --api-url http://<CT-IP>:8000/api/v1 --issuer-url http://<CT-IP>:8000
@@ -110,8 +130,10 @@ STORAGE CT_PASSWORD SSHKEY PORT PUBLIC_URL`.
 ... " --uninstall --yes
 ```
 
-`--update` holt den gepinnten Upstream-Tag neu, behält `.env`/Secrets und Docker-Volumes
-(Postgres, RustFS, Memory) und zieht die Images neu. Andere Version: `--update --version v0.2.42`.
+`--update` holt den gepinnten Upstream-Tag neu, behält `.env`/Secrets, bestehende
+Admin-Zugangsdaten (wenn `/opt/omnara/admin-credentials.txt` fehlt, wird das Konto
+nachgezogen) und Docker-Volumes (Postgres, RustFS, Memory) und zieht die Images neu.
+Andere Version: `--update --version v0.2.42`.
 Stack-Logs: `pct exec <CTID> -- docker compose -f /opt/omnara/compose.yaml -f /opt/omnara/compose.installer.yaml --project-directory /opt/omnara -p omnara --profile app logs -f`.
 
 ## Architektur & Dateien im Container
@@ -120,6 +142,7 @@ Stack-Logs: `pct exec <CTID> -- docker compose -f /opt/omnara/compose.yaml -f /o
 |---|---|
 | `/opt/omnara/` | Git-Checkout (compose.yaml, gepatchte gateway.nginx.conf) + `.env` (chmod 600), `compat.js`, `compose.installer.yaml` |
 | `/opt/omnara/.env` | Port, Public-URL, generierte Secrets, Release-Pin |
+| `/opt/omnara/admin-credentials.txt` | Automatisch angelegtes Admin-Konto (`OMNARA_ADMIN_EMAIL` / `OMNARA_ADMIN_PASSWORD`), `chmod 600`, nur root im CT |
 | `/opt/omnara/compat.js` | LAN-HTTP-Shim für `crypto.randomUUID`/`navigator.clipboard` (per nginx `sub_filter` vor `</head>` injiziert) |
 | `/opt/omnara/compose.installer.yaml` | Mountet `compat.js` in den Gateway-Container (Compose-Merge über `-f`) |
 | `omnara.service` | systemd `Type=oneshot` → `docker compose ... up -d` / `down` |
@@ -142,6 +165,9 @@ Stack-Logs: `pct exec <CTID> -- docker compose -f /opt/omnara/compose.yaml -f /o
   `docs/self-hosting/configuration.mdx` im Upstream-Repo) und
   `OMNARA_ALLOW_INSECURE_DEV_DEFAULTS` entfernen.
 - **Root-Passwort** wird einmal in der Summary angezeigt – danach ändern.
+- **Admin-Passwort** wird in der Summary angezeigt und root-only in
+  `/opt/omnara/admin-credentials.txt` gespeichert (nicht in `.env`). Nach dem Erst-Login
+  bei Bedarf in der UI ändern; die Datei bleibt bis zum nächsten `--force`/Löschen erhalten.
 - App-Services laufen als nonroot-User in den offiziellen Distroless-/nginx-Images; der CT
   selbst ist unprivileged.
 
@@ -152,6 +178,8 @@ Stack-Logs: `pct exec <CTID> -- docker compose -f /opt/omnara/compose.yaml -f /o
 | Docker in LXC | braucht `nesting=1`, `keyctl=1` | gesetzt bei `pct create` |
 | Postgres 18 | eigenes Volume-Layout `/var/lib/postgresql` | offizielles Compose + Volume `postgres18-data` |
 | Host-Guard | API lehnt unbekannte Host-Header ab | `OMNARA_PUBLIC_URL` wird auf CT-IP:Port gesetzt; bei DHCP-Änderung `--update` |
+| Admin-Auto-Anlage | Signup-Mail wird asynchron geloggt; Token nur im Console-Log | Installer pollt `compose logs api` (~30 s) nach `verify-email#token=`, verifiziert und testet den Login |
+| Passwort-Policy | Omnara verlangt ≥12 Zeichen, Klein/Groß/Zahl/Sonderzeichen, E-Mail nicht enthalten | Generator erzeugt policy-konformes 24-Zeichen-Passwort; `--admin-password` wird vorab geprüft |
 | Browser Secure Context | `crypto.randomUUID`/`navigator.clipboard` fehlen auf LAN-HTTP → UI-Crash nach Login | `compat.js` per nginx-`sub_filter` injiziert (UUID aus `crypto.getRandomValues`) |
 | DHCP-IP-Wechsel | Link/Host-Prüfung passt nicht mehr | `--update` zieht Auto-`OMNARA_PUBLIC_URL` nach |
 | DNS im CT | `_apt` kann in unprivilegierten CTs oft nicht auflösen | Resolver-Dateien `0644`, Sonde als `_apt`, Fallback `APT::Sandbox::User=root` |

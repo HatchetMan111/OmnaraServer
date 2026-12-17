@@ -28,6 +28,8 @@ UPSTREAM_OWNER="${UPSTREAM_OWNER:-omnara-ai}"
 UPSTREAM_REPO="${UPSTREAM_REPO:-omnara}"
 ACTION="${ACTION:-install}"
 PUBLIC_URL_GIVEN="${PUBLIC_URL_GIVEN:-0}"
+ADMIN_EMAIL="${ADMIN_EMAIL:-admin@omnara.local}"
+ADMIN_PASSWORD="${ADMIN_PASSWORD:-}"
 COMPOSE_PROJECT="omnara"
 TAG="cluster-${OMNARA_RELEASE}"
 
@@ -260,6 +262,95 @@ dotenv_set() {
     mv -f "$tmp" .env
 }
 
+# Legt ein verifiziertes Admin-Konto über die öffentliche Auth-API an:
+# Signup → Console-Mail-Link (Token) aus den API-Logs → E-Mail-Verifizierung
+# mit Passwort → Login-Test. Schreibt die Zugangsdaten nach
+# ${APP_DIR}/admin-credentials.txt (chmod 600); vorhandene Datei bleibt bei
+# --update unangetastet.
+provision_admin_account() {
+    local cred_file="${APP_DIR}/admin-credentials.txt"
+    local admin_email="${ADMIN_EMAIL:-admin@omnara.local}"
+    local admin_password="${ADMIN_PASSWORD:-}"
+    local public_url admin_host api signup_code verify_code login_code tries block token
+    local signup_out="/tmp/omnara-admin-signup.out"
+    local verify_out="/tmp/omnara-admin-verify.out"
+
+    if [[ -f "$cred_file" ]]; then
+        echo "    Admin-Zugang bereits vorhanden (${cred_file}) – bleibt unverändert"
+        return 0
+    fi
+    if [[ -z "$admin_password" ]]; then
+        warn "ADMIN_PASSWORD fehlt – kein Admin-Konto angelegt."
+        return 1
+    fi
+    public_url="$(dotenv_get OMNARA_PUBLIC_URL)"
+    [[ -n "$public_url" ]] || public_url="${PUBLIC_URL}"
+    admin_host="${public_url#*://}"
+    admin_host="${admin_host%%/*}"
+    api="http://127.0.0.1:${UI_PORT}"
+
+    echo ">>> Admin-Konto anlegen (${admin_email}) ..."
+    signup_code="$(curl -sS -o "$signup_out" -w '%{http_code}' \
+        -X POST "${api}/api/auth/signup" \
+        -H "Host: ${admin_host}" -H "Origin: ${public_url}" \
+        -H 'Content-Type: application/json' \
+        --data "{\"email\":\"${admin_email}\"}" || true)"
+    if [[ "${signup_code}" != "202" ]]; then
+        warn "Signup-API antwortete mit HTTP ${signup_code:-?} ($(cat "$signup_out" 2>/dev/null || true))"
+        return 1
+    fi
+
+    token=""
+    for tries in $(seq 1 30); do
+        block="$(compose logs --no-color api 2>&1 | awk -v target="To: ${admin_email}" '
+            /--- Omnara auth email ---/ { inblock=1; matchto=0; buf=""; next }
+            /--- end Omnara auth email ---/ {
+                if (inblock && matchto && buf ~ /verify-email#token=/) last=buf;
+                inblock=0; next
+            }
+            inblock && index($0, target) { matchto=1 }
+            inblock { buf = buf "\n" $0 }
+            END { if (last != "") print last }
+        ' 2>/dev/null || true)"
+        token="$(printf '%s\n' "$block" | grep -oE 'verify-email#token=[a-f0-9]+' | tail -n1 | cut -d= -f2 || true)"
+        if [[ -n "$token" ]]; then
+            break
+        fi
+        sleep 1
+    done
+    if [[ -z "$token" ]]; then
+        warn "Kein Verifizierungs-Token in den API-Logs gefunden (E-Mail evtl. schon registriert?)."
+        return 1
+    fi
+
+    verify_code="$(curl -sS -o "$verify_out" -w '%{http_code}' \
+        -X POST "${api}/api/auth/email/verify" \
+        -H "Host: ${admin_host}" -H "Origin: ${public_url}" \
+        -H 'Content-Type: application/json' \
+        --data "{\"token\":\"${token}\",\"password\":\"${admin_password}\",\"display_name\":\"Administrator\"}" || true)"
+    if [[ "${verify_code}" != "200" ]]; then
+        warn "E-Mail-Verifizierung fehlgeschlagen (HTTP ${verify_code:-?}: $(cat "$verify_out" 2>/dev/null || true))"
+        return 1
+    fi
+
+    login_code="$(curl -sS -o /dev/null -w '%{http_code}' \
+        -X POST "${api}/api/auth/login" \
+        -H "Host: ${admin_host}" -H "Origin: ${public_url}" \
+        -H 'Content-Type: application/json' \
+        --data "{\"email\":\"${admin_email}\",\"password\":\"${admin_password}\"}" || true)"
+    if [[ "${login_code}" != "200" ]]; then
+        warn "Login-Test mit dem Admin-Konto fehlgeschlagen (HTTP ${login_code:-?})."
+        return 1
+    fi
+
+    ( umask 077; printf 'OMNARA_ADMIN_EMAIL=%s\nOMNARA_ADMIN_PASSWORD=%s\n' \
+        "$admin_email" "$admin_password" > "$cred_file" )
+    chmod 600 "$cred_file" 2>/dev/null || true
+    rm -f "$signup_out" "$verify_out"
+    ok "Admin-Konto angelegt und Login getestet: ${admin_email}"
+    return 0
+}
+
 echo ">>> .env erzeugen / aktualisieren (Secrets bleiben bei Update erhalten) ..."
 fresh_env=0
 if [[ ! -f .env ]]; then
@@ -396,6 +487,13 @@ for _ in $(seq 1 60); do
 done
 [[ "${ui_ok}" -eq 1 ]] || die "Web-UI antwortet nicht (letzter HTTP-Code: ${code:-keiner}).\n  Debug: docker compose -f ${APP_DIR}/compose.yaml -f ${APP_DIR}/compose.installer.yaml --project-directory ${APP_DIR} -p omnara --profile app ps -a\n         docker compose -f ${APP_DIR}/compose.yaml -f ${APP_DIR}/compose.installer.yaml --project-directory ${APP_DIR} -p omnara --profile app logs --tail 60 web gateway"
 ok "Web-UI antwortet (HTTP ${code})"
+
+if ! provision_admin_account; then
+    if [[ "${ACTION}" == "install" ]]; then
+        die "Admin-Konto konnte nicht angelegt werden – bitte API-Logs prüfen:\n  docker compose -f ${APP_DIR}/compose.yaml -f ${APP_DIR}/compose.installer.yaml --project-directory ${APP_DIR} -p omnara --profile app logs --tail 80 api"
+    fi
+    warn "Admin-Konto nicht automatisch angelegt – bestehende Zugänge bleiben nutzbar."
+fi
 
 rm -f /tmp/omnara-healthz.out
 
