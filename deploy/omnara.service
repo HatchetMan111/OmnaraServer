@@ -1,0 +1,18 @@
+[Unit]
+Description=Omnara – managed agent platform (Docker Compose, omnara-ai/omnara)
+Wants=network-online.target
+After=network-online.target docker.service
+Requires=docker.service
+
+[Service]
+Type=oneshot
+RemainAfterExit=yes
+WorkingDirectory=/opt/omnara
+ExecStart=/usr/bin/docker compose -f /opt/omnara/compose.yaml --project-directory /opt/omnara -p omnara --profile app up -d
+ExecStop=/usr/bin/docker compose -f /opt/omnara/compose.yaml --project-directory /opt/omnara -p omnara --profile app down
+Restart=no
+TimeoutStartSec=900
+TimeoutStopSec=180
+
+[Install]
+WantedBy=multi-user.target
