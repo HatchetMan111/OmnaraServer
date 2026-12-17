@@ -604,7 +604,26 @@ services:
     profiles: ["app"]
 EOF
     cat > "$HS/fixtures/gateway.nginx.conf" <<'EOF'
-server { listen 8080; server_name _; }
+map $http_upgrade $connection_upgrade {
+    default upgrade;
+    ""      close;
+}
+
+server {
+    listen 8080;
+    server_name _;
+
+    resolver 127.0.0.11 valid=10s ipv6=off;
+
+    location ~ ^/(?:api|mcp|install|\.well-known|healthz)(?:/|$) {
+        proxy_pass http://api:8080;
+    }
+
+    location / {
+        set $web_upstream http://web:8080;
+        proxy_pass $web_upstream;
+    }
+}
 EOF
 }
 
@@ -691,12 +710,16 @@ TMP_INNER="$MK/extract-inner.sh"
 mkdir -p "$MK/extract-inner-dir"
 awk '/<<.INNEREOF./{f=1;next} /^INNEREOF$/{f=0} f' "$SCRIPT" > "$TMP_INNER"
 awk '/<<.UNITEOF./{f=1;next} /^UNITEOF$/{f=0} f' "$TMP_INNER" > "$MK/extract-unit.service"
+awk '/<<.COMPATEOF./{f=1;next} /^COMPATEOF$/{f=0} f' "$TMP_INNER" > "$MK/extract-compat.js"
+awk '/<<.EXTRAEOF./{f=1;next} /^EXTRAEOF$/{f=0} f' "$TMP_INNER" > "$MK/extract-compose.installer.yaml"
 
 t "Statik"
 if bash -n "$SCRIPT" 2>/dev/null; then pass "bash -n install/omnara.sh"; else fail "bash -n install/omnara.sh"; fi
 if bash -n "$TMP_INNER" 2>/dev/null; then pass "bash -n Inner-Setup-Script (extrahiert)"; else fail "bash -n Inner-Setup-Script"; fi
 if cmp -s "$ROOT/deploy/setup-inner.sh" "$TMP_INNER"; then pass "Embedded Inner == deploy/setup-inner.sh"; else fail "Embedded Inner == deploy/setup-inner.sh" "Dateien weichen ab"; fi
 if cmp -s "$ROOT/deploy/omnara.service" "$MK/extract-unit.service"; then pass "Embedded Unit == deploy/omnara.service"; else fail "Embedded Unit == deploy/omnara.service" "Dateien weichen ab"; fi
+if cmp -s "$ROOT/deploy/compat.js" "$MK/extract-compat.js"; then pass "Embedded compat.js == deploy/compat.js"; else fail "Embedded compat.js == deploy/compat.js" "Dateien weichen ab"; fi
+if cmp -s "$ROOT/deploy/compose.installer.yaml" "$MK/extract-compose.installer.yaml"; then pass "Embedded compose.installer.yaml == deploy/"; else fail "Embedded compose.installer.yaml == deploy/" "Dateien weichen ab"; fi
 if command -v shellcheck >/dev/null 2>&1; then
     if shellcheck -S warning "$SCRIPT" >/dev/null 2>&1; then pass "shellcheck -S warning sauber"; else fail "shellcheck -S warning" "$(shellcheck -S warning "$SCRIPT" 2>&1 | head -3)"; fi
 else
@@ -795,7 +818,16 @@ assert_fregex "$MK/opt/omnara/.env" "^OMNARA_SAFETY_IDENTIFIER_KEY='[A-Za-z0-9+/
 assert_fnotcontains "$MK/opt/omnara/.env" "dev-local"
 assert_fnotcontains "$MK/opt/omnara/.env" "omnara-insecure-dev"
 assert_fcontains "$MK/opt/omnara/compose.yaml" "omnara-api"
+assert_file "$MK/opt/omnara/compat.js"
+assert_fcontains "$MK/opt/omnara/compat.js" "crypto.randomUUID"
+assert_file "$MK/opt/omnara/compose.installer.yaml"
+assert_fcontains "$MK/opt/omnara/compose.installer.yaml" "compat.js"
+assert_fcontains "$MK/opt/omnara/gateway.nginx.conf" "__omnara-compat.js"
+assert_fcontains "$MK/opt/omnara/gateway.nginx.conf" "sub_filter"
+assert_fcontains "$MK/opt/omnara/gateway.nginx.conf" "Accept-Encoding"
+assert_out "LAN-HTTP-Kompatibilitäts-Shim aktiv"
 assert_fcontains "$MK/etc/systemd/system/omnara.service" "ExecStart=/usr/bin/docker compose -f /opt/omnara/compose.yaml"
+assert_fcontains "$MK/etc/systemd/system/omnara.service" "-f /opt/omnara/compose.installer.yaml"
 assert_fcontains "$MK/etc/systemd/system/omnara.service" "--profile app up -d"
 assert_fcontains "$MK/etc/systemd/system/omnara.service" "After=network-online.target docker.service"
 assert_fcontains "$MK/etc/dhcp/dhclient-enter-hooks.d/no-dns" "make_resolv_conf"
@@ -976,6 +1008,8 @@ assert_fcontains "$MK/opt/omnara/.env" "OMNARA_PUBLIC_URL=http://10.120.5.99:810
 assert_fcontains "$MK/opt/omnara/.env" "OMNARA_INSTALLER_AUTO_PUBLIC_URL=1"
 assert_fcontains "$MK/opt/omnara/.env" "OMNARA_RELEASE=v0.2.41"
 assert_out "http://10.120.5.99:8100"
+n_gw=$(/bin/grep -c 'location = /__omnara-compat.js' "$MK/opt/omnara/gateway.nginx.conf" || true)
+if [[ "$n_gw" == "1" ]]; then pass "Gateway-Patch bleibt bei Update idempotent (1x)"; else fail "Gateway-Patch nicht idempotent" "location-Bloecke: $n_gw"; fi
 
 t "Update mit manueller Public-URL behält sie (Marker AUTO=0)"
 seed_installed_ct

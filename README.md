@@ -25,7 +25,8 @@ Das Script:
   bzw. 12, `nesting=1 keyctl=1`, `onboot=1`, Hostname `omnara`, nächste freie CT-ID ab 200)
 - installiert Docker CE und klont das offizielle Omnara-Repo am gepinnten Git-Tag
   `cluster-v0.2.41`, Images `ghcr.io/omnara-ai/omnara-*:v0.2.41` (**kein Build im CT**;
-  der Upstream-`compose.override.yaml`/Source-Build wird bewusst ignoriert: `-f compose.yaml`)
+  der Upstream-`compose.override.yaml`/Source-Build wird bewusst ignoriert:
+  `-f compose.yaml -f compose.installer.yaml`)
 - startet das offizielle Compose-Set (Profil `app`): `api`, `worker`, `maintenance`, `migrate`
   (One-Shot), `web`, `gateway` + `postgres:18-alpine`, `valkey:9-alpine`, `rustfs` (S3-kompatibler
   Blob-Store) – 9 Container
@@ -38,6 +39,13 @@ Das Script:
 - setzt `OMNARA_PUBLIC_URL` automatisch auf `http://<CT-IP>:<PORT>` und zieht sie bei
   `--update` nach (DHCP-IP-Wechsel); ein manuell per `--public-url` gesetzter Wert bleibt erhalten
 - richtet **systemd** ein (`omnara.service`, `Type=oneshot`, `RemainAfterExit=yes`) → reboot-sicher
+- **LAN-HTTP-Browser-Kompatibilität:** Der Browser stellt `crypto.randomUUID()` und
+  `navigator.clipboard` nur in Secure Contexts (HTTPS/localhost) bereit – über
+  `http://<CT-IP>:8000` würde die Konsole nach dem Login auf `/onboarding` mit
+  „crypto.randomUUID is not a function“ abstürzen. Der Installer hängt deshalb per nginx
+  `sub_filter` einen kleinen same-origin-Shim (`compat.js`; UUID-Bytes weiter aus dem
+  CSPRNG-backed `crypto.getRandomValues()`) ins Gateway und liefert ihn über
+  `compose.installer.yaml` in den Gateway-Container – die Upstream-Images bleiben unverändert
 - verifiziert: Service aktiv, Compose-Services oben, API-Healthcheck `200` auf `/healthz`
   und Web-UI `200` vom Host aus
 
@@ -74,8 +82,8 @@ STORAGE CT_PASSWORD SSHKEY PORT PUBLIC_URL`.
    erscheint der Verifizierungs-Link in den API-Logs:
 
    ```bash
-   pct exec <CTID> -- docker compose -f /opt/omnara/compose.yaml --project-directory /opt/omnara \
-     -p omnara --profile app logs api | grep -A8 'Omnara auth email'
+   pct exec <CTID> -- docker compose -f /opt/omnara/compose.yaml -f /opt/omnara/compose.installer.yaml \
+     --project-directory /opt/omnara -p omnara --profile app logs api | grep -A8 'Omnara auth email'
    ```
 
    Alternativ live mit `logs -f api`. Hinweis: Link- und Host-Prüfung nutzen `OMNARA_PUBLIC_URL`
@@ -104,14 +112,16 @@ STORAGE CT_PASSWORD SSHKEY PORT PUBLIC_URL`.
 
 `--update` holt den gepinnten Upstream-Tag neu, behält `.env`/Secrets und Docker-Volumes
 (Postgres, RustFS, Memory) und zieht die Images neu. Andere Version: `--update --version v0.2.42`.
-Stack-Logs: `pct exec <CTID> -- docker compose -f /opt/omnara/compose.yaml --project-directory /opt/omnara -p omnara --profile app logs -f`.
+Stack-Logs: `pct exec <CTID> -- docker compose -f /opt/omnara/compose.yaml -f /opt/omnara/compose.installer.yaml --project-directory /opt/omnara -p omnara --profile app logs -f`.
 
 ## Architektur & Dateien im Container
 
 | Pfad / Dienst | Zweck |
 |---|---|
-| `/opt/omnara/` | Git-Checkout (compose.yaml, gateway.nginx.conf) + `.env` (chmod 600) |
+| `/opt/omnara/` | Git-Checkout (compose.yaml, gepatchte gateway.nginx.conf) + `.env` (chmod 600), `compat.js`, `compose.installer.yaml` |
 | `/opt/omnara/.env` | Port, Public-URL, generierte Secrets, Release-Pin |
+| `/opt/omnara/compat.js` | LAN-HTTP-Shim für `crypto.randomUUID`/`navigator.clipboard` (per nginx `sub_filter` vor `</head>` injiziert) |
+| `/opt/omnara/compose.installer.yaml` | Mountet `compat.js` in den Gateway-Container (Compose-Merge über `-f`) |
 | `omnara.service` | systemd `Type=oneshot` → `docker compose ... up -d` / `down` |
 | Docker-Volumes `omnara_postgres18-data`, `omnara_rustfs-data`, `omnara_memory-data` | Alle Daten (Update-sicher) |
 | Ports | `8000` Gateway/UI (LAN); `55432` Postgres, `6379` Redis, `59000` RustFS nur `127.0.0.1` im CT |
@@ -142,6 +152,7 @@ Stack-Logs: `pct exec <CTID> -- docker compose -f /opt/omnara/compose.yaml --pro
 | Docker in LXC | braucht `nesting=1`, `keyctl=1` | gesetzt bei `pct create` |
 | Postgres 18 | eigenes Volume-Layout `/var/lib/postgresql` | offizielles Compose + Volume `postgres18-data` |
 | Host-Guard | API lehnt unbekannte Host-Header ab | `OMNARA_PUBLIC_URL` wird auf CT-IP:Port gesetzt; bei DHCP-Änderung `--update` |
+| Browser Secure Context | `crypto.randomUUID`/`navigator.clipboard` fehlen auf LAN-HTTP → UI-Crash nach Login | `compat.js` per nginx-`sub_filter` injiziert (UUID aus `crypto.getRandomValues`) |
 | DHCP-IP-Wechsel | Link/Host-Prüfung passt nicht mehr | `--update` zieht Auto-`OMNARA_PUBLIC_URL` nach |
 | DNS im CT | `_apt` kann in unprivilegierten CTs oft nicht auflösen | Resolver-Dateien `0644`, Sonde als `_apt`, Fallback `APT::Sandbox::User=root` |
 | Template-Architektur | arm64/amd64-Mix bricht `pct start` | Templates nach Host-Arch gefiltert + Start-Verifikation |
@@ -151,8 +162,9 @@ Stack-Logs: `pct exec <CTID> -- docker compose -f /opt/omnara/compose.yaml --pro
 
 ## Entwicklung / Test
 
-`install/omnara.sh` ist der Host-Installer (Einzeiler-Ziel); `deploy/setup-inner.sh` und
-`deploy/omnara.service` sind die Referenzen, die identisch in den Installer eingebettet sind
+`install/omnara.sh` ist der Host-Installer (Einzeiler-Ziel); `deploy/setup-inner.sh`,
+`deploy/omnara.service`, `deploy/compat.js` und `deploy/compose.installer.yaml` sind die
+Referenzen, die identisch in den Installer eingebettet sind
 (der Mock-Harness prüft die Gleichheit). Mock-Harness ohne Proxmox/Docker:
 
 ```bash

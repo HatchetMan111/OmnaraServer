@@ -1,0 +1,8 @@
+# Vom Omnara-Installer ergänzt (nicht Teil des Upstream-Repos):
+# Mountet den LAN-HTTP-Kompatibilitäts-Shim in das Gateway (nginx).
+# Wird zusammen mit compose.yaml genutzt:
+#   docker compose -f compose.yaml -f compose.installer.yaml --profile app up -d
+services:
+  gateway:
+    volumes:
+      - ./compat.js:/etc/nginx/compat.js:ro

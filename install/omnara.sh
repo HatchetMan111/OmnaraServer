@@ -15,7 +15,12 @@
 #  KEIN Build im CT. DB/Redis/S3 sind nur im internen Compose-Netz bzw. auf
 #  127.0.0.1 erreichbar; nur das Gateway ist im LAN offen (0.0.0.0:<PORT>,
 #  Default 8000). Der Upstream-Source-Build-Override wird bewusst NICHT
-#  geladen (-f compose.yaml).
+#  geladen (-f compose.yaml + -f compose.installer.yaml).
+#  LAN-HTTP-Kompatibilität: Das Gateway injiziert per nginx sub_filter einen
+#  kleinen Shim (compat.js) für crypto.randomUUID/navigator.clipboard, die
+#  Browser nur in Secure Contexts (HTTPS/localhost) anbieten – sonst crasht
+#  die Konsole nach dem Login auf /onboarding („crypto.randomUUID is not a
+#  function“). UUID-Bytes kommen weiter aus crypto.getRandomValues().
 #
 #  Secrets: Der Installer generiert echte Encryption-/Signing-Keys in
 #  /opt/omnara/.env (chmod 600). E-Mail läuft standardmäßig über den
@@ -127,9 +132,9 @@ on_error() {
         pct exec "$CT_ID" -- sh -c '
             tail -n 40 /var/log/omnara-setup.log 2>/dev/null
             echo "--- docker compose ps -a ---"
-            docker compose -f /opt/omnara/compose.yaml --project-directory /opt/omnara -p omnara --profile app ps -a 2>/dev/null || true
+            docker compose -f /opt/omnara/compose.yaml -f /opt/omnara/compose.installer.yaml --project-directory /opt/omnara -p omnara --profile app ps -a 2>/dev/null || true
             echo "--- docker compose logs (letzte 25 Zeilen) ---"
-            docker compose -f /opt/omnara/compose.yaml --project-directory /opt/omnara -p omnara --profile app logs --tail 25 2>/dev/null || true
+            docker compose -f /opt/omnara/compose.yaml -f /opt/omnara/compose.installer.yaml --project-directory /opt/omnara -p omnara --profile app logs --tail 25 2>/dev/null || true
             echo "--- journalctl -u omnara -u docker ---"
             journalctl -u omnara --no-pager 2>/dev/null | tail -n 10 || true
             journalctl -u docker --no-pager 2>/dev/null | tail -n 10 || true
@@ -537,8 +542,8 @@ COMPOSE_PROJECT="omnara"
 TAG="cluster-${OMNARA_RELEASE}"
 
 compose() {
-    docker compose -f "${APP_DIR}/compose.yaml" --project-directory "${APP_DIR}" \
-        -p "${COMPOSE_PROJECT}" --profile app "$@"
+    docker compose -f "${APP_DIR}/compose.yaml" -f "${APP_DIR}/compose.installer.yaml" \
+        --project-directory "${APP_DIR}" -p "${COMPOSE_PROJECT}" --profile app "$@"
 }
 
 echo ">>> DNS festschreiben (DHCP-DNS des Netzes ist unzuverlässig) ..."
@@ -618,6 +623,106 @@ fi
 [[ -f "${APP_DIR}/compose.yaml" ]] || die "compose.yaml fehlt im Checkout (${TAG})."
 [[ -f "${APP_DIR}/gateway.nginx.conf" ]] || die "gateway.nginx.conf fehlt im Checkout (${TAG})."
 ok "Omnara-Repo bereit (${TAG})"
+
+echo ">>> LAN-HTTP-Kompatibilitäts-Shim installieren (crypto.randomUUID/Clipboard) ..."
+cat > "${APP_DIR}/compat.js" <<'COMPATEOF'
+/* Omnara LAN-HTTP compatibility shim (injected by the Proxmox installer).
+ * Browsers expose crypto.randomUUID() and navigator.clipboard only in secure
+ * contexts (HTTPS or localhost). On a plain-HTTP LAN origin the console would
+ * crash after login with "crypto.randomUUID is not a function". The bytes for
+ * UUIDs still come from crypto.getRandomValues(), which is available in
+ * insecure contexts and remains CSPRNG-backed. For internet exposure use
+ * HTTPS via --public-url instead.
+ */
+(function () {
+  if (typeof crypto !== 'undefined' && typeof crypto.randomUUID !== 'function') {
+    var uuid = function () {
+      var bytes = new Uint8Array(16);
+      crypto.getRandomValues(bytes);
+      bytes[6] = (bytes[6] & 0x0f) | 0x40;
+      bytes[8] = (bytes[8] & 0x3f) | 0x80;
+      var hex = [];
+      for (var i = 0; i < 16; i++) {
+        hex.push((bytes[i] + 0x100).toString(16).slice(1));
+      }
+      return (
+        hex.slice(0, 4).join('') + '-' +
+        hex.slice(4, 6).join('') + '-' +
+        hex.slice(6, 8).join('') + '-' +
+        hex.slice(8, 10).join('') + '-' +
+        hex.slice(10, 16).join('')
+      );
+    };
+    try {
+      Object.defineProperty(crypto, 'randomUUID', { value: uuid, configurable: true });
+    } catch (e) {
+      try { crypto.randomUUID = uuid; } catch (e2) { /* ignore */ }
+    }
+  }
+  if (typeof navigator !== 'undefined' && navigator.clipboard === undefined) {
+    try {
+      navigator.clipboard = {
+        writeText: function (text) {
+          return new Promise(function (resolve) {
+            try {
+              var ta = document.createElement('textarea');
+              ta.value = String(text);
+              ta.setAttribute('readonly', '');
+              ta.style.position = 'fixed';
+              ta.style.top = '-1000px';
+              ta.style.opacity = '0';
+              document.body.appendChild(ta);
+              ta.select();
+              document.execCommand('copy');
+              document.body.removeChild(ta);
+            } catch (e) { /* ignore */ }
+            resolve();
+          });
+        }
+      };
+    } catch (e) { /* ignore */ }
+  }
+})();
+COMPATEOF
+cat > "${APP_DIR}/compose.installer.yaml" <<'EXTRAEOF'
+# Vom Omnara-Installer ergänzt (nicht Teil des Upstream-Repos):
+# Mountet den LAN-HTTP-Kompatibilitäts-Shim in das Gateway (nginx).
+# Wird zusammen mit compose.yaml genutzt:
+#   docker compose -f compose.yaml -f compose.installer.yaml --profile app up -d
+services:
+  gateway:
+    volumes:
+      - ./compat.js:/etc/nginx/compat.js:ro
+EXTRAEOF
+chmod 0644 "${APP_DIR}/compat.js" "${APP_DIR}/compose.installer.yaml"
+
+# Gateway-nginx: Shim-Script vor </head> injizieren (sub_filter) und als
+# same-origin-Datei ausliefern. Idempotent über die Marker-Zeile.
+if ! grep -q '__omnara-compat' "${APP_DIR}/gateway.nginx.conf"; then
+    gw_tmp="${APP_DIR}/gateway.nginx.conf.tmp"
+    awk '
+    function print_compat() {
+        print "    location = /__omnara-compat.js {"
+        print "        alias /etc/nginx/compat.js;"
+        print "        default_type application/javascript;"
+        print "        add_header Cache-Control \"no-cache\";"
+        print "    }"
+        print ""
+        print "    location / {"
+        print "        proxy_set_header Accept-Encoding \"\";"
+        print "        sub_filter_once on;"
+        print "        sub_filter '\''</head>'\'' '\''<script src=\"/__omnara-compat.js\"></script></head>'\'';"
+    }
+    /^[[:space:]]*location \/ \{/ && !done { print_compat(); done=1; next }
+    { print }
+    END { if (!done) exit 3 }
+    ' "${APP_DIR}/gateway.nginx.conf" > "$gw_tmp" \
+        && mv "$gw_tmp" "${APP_DIR}/gateway.nginx.conf" \
+        || { rm -f "$gw_tmp"; die "gateway.nginx.conf konnte nicht gepatcht werden (Upstream-Format geändert?)."; }
+    grep -q '__omnara-compat' "${APP_DIR}/gateway.nginx.conf" \
+        || die "gateway.nginx.conf-Patch fehlgeschlagen."
+fi
+ok "LAN-HTTP-Kompatibilitäts-Shim aktiv (crypto.randomUUID/Clipboard)"
 
 cd "${APP_DIR}"
 
@@ -723,7 +828,7 @@ chmod 600 .env
 ok ".env bereit (chmod 600)"
 
 echo ">>> Compose-Konfiguration validieren ..."
-compose config -q || die "docker compose config meldet Fehler (.env/Compose prüfen).\n  Debug: cd ${APP_DIR} && docker compose -f compose.yaml --profile app config"
+compose config -q || die "docker compose config meldet Fehler (.env/Compose prüfen).\n  Debug: cd ${APP_DIR} && docker compose -f compose.yaml -f compose.installer.yaml --profile app config"
 ok "Compose-Konfiguration gültig"
 
 echo ">>> systemd-Unit omnara.service schreiben ..."
@@ -739,8 +844,8 @@ Requires=docker.service
 Type=oneshot
 RemainAfterExit=yes
 WorkingDirectory=/opt/omnara
-ExecStart=/usr/bin/docker compose -f /opt/omnara/compose.yaml --project-directory /opt/omnara -p omnara --profile app up -d
-ExecStop=/usr/bin/docker compose -f /opt/omnara/compose.yaml --project-directory /opt/omnara -p omnara --profile app down
+ExecStart=/usr/bin/docker compose -f /opt/omnara/compose.yaml -f /opt/omnara/compose.installer.yaml --project-directory /opt/omnara -p omnara --profile app up -d
+ExecStop=/usr/bin/docker compose -f /opt/omnara/compose.yaml -f /opt/omnara/compose.installer.yaml --project-directory /opt/omnara -p omnara --profile app down
 Restart=no
 TimeoutStartSec=900
 TimeoutStopSec=180
@@ -762,7 +867,7 @@ for attempt in 1 2 3; do
     echo "    Pull-Versuch ${attempt}/3 fehlgeschlagen – warte 10 s und retry ..."
     sleep 10
 done
-[[ "${pull_ok}" -eq 1 ]] || die "docker compose pull nach 3 Versuchen fehlgeschlagen.\n  Debug: cd ${APP_DIR} && docker compose -f compose.yaml --profile app pull\n  (Exit 137 = OOM: CT-RAM erhöhen, z. B. --memory 6144)"
+[[ "${pull_ok}" -eq 1 ]] || die "docker compose pull nach 3 Versuchen fehlgeschlagen.\n  Debug: cd ${APP_DIR} && docker compose -f compose.yaml -f compose.installer.yaml --profile app pull\n  (Exit 137 = OOM: CT-RAM erhöhen, z. B. --memory 6144)"
 ok "Images gepullt"
 
 echo ">>> Omnara-Stack starten (systemctl restart omnara → docker compose up -d) ..."
@@ -779,7 +884,7 @@ for _ in $(seq 1 120); do
     fi
     sleep 3
 done
-[[ "${health_ok}" -eq 1 ]] || die "API antwortet nicht (letzter HTTP-Code: ${code:-keiner}).\n  Debug: docker compose -f ${APP_DIR}/compose.yaml --project-directory ${APP_DIR} -p omnara --profile app ps -a\n         docker compose -f ${APP_DIR}/compose.yaml --project-directory ${APP_DIR} -p omnara --profile app logs --tail 60 api migrate postgres"
+[[ "${health_ok}" -eq 1 ]] || die "API antwortet nicht (letzter HTTP-Code: ${code:-keiner}).\n  Debug: docker compose -f ${APP_DIR}/compose.yaml -f ${APP_DIR}/compose.installer.yaml --project-directory ${APP_DIR} -p omnara --profile app ps -a\n         docker compose -f ${APP_DIR}/compose.yaml -f ${APP_DIR}/compose.installer.yaml --project-directory ${APP_DIR} -p omnara --profile app logs --tail 60 api migrate postgres"
 ok "API-Healthcheck OK (HTTP 200 auf /healthz)"
 
 echo ">>> Warte auf Web-UI (http://127.0.0.1:${UI_PORT}/) ..."
@@ -793,7 +898,7 @@ for _ in $(seq 1 60); do
     fi
     sleep 2
 done
-[[ "${ui_ok}" -eq 1 ]] || die "Web-UI antwortet nicht (letzter HTTP-Code: ${code:-keiner}).\n  Debug: docker compose -f ${APP_DIR}/compose.yaml --project-directory ${APP_DIR} -p omnara --profile app ps -a\n         docker compose -f ${APP_DIR}/compose.yaml --project-directory ${APP_DIR} -p omnara --profile app logs --tail 60 web gateway"
+[[ "${ui_ok}" -eq 1 ]] || die "Web-UI antwortet nicht (letzter HTTP-Code: ${code:-keiner}).\n  Debug: docker compose -f ${APP_DIR}/compose.yaml -f ${APP_DIR}/compose.installer.yaml --project-directory ${APP_DIR} -p omnara --profile app ps -a\n         docker compose -f ${APP_DIR}/compose.yaml -f ${APP_DIR}/compose.installer.yaml --project-directory ${APP_DIR} -p omnara --profile app logs --tail 60 web gateway"
 ok "Web-UI antwortet (HTTP ${code})"
 
 rm -f /tmp/omnara-healthz.out
@@ -847,7 +952,7 @@ verify_installation() {
     ok "Service ${SERVICE_NAME} ist aktiv (systemctl is-active)"
 
     local ps_out="" missing=""
-    ps_out=$(pct exec "$CT_ID" -- docker compose -f "$APP_DIR/compose.yaml" --project-directory "$APP_DIR" \
+    ps_out=$(pct exec "$CT_ID" -- docker compose -f "$APP_DIR/compose.yaml" -f "$APP_DIR/compose.installer.yaml" --project-directory "$APP_DIR" \
              -p omnara --profile app ps --format '{{.Service}} {{.State}}' 2>/dev/null || true)
     local svc
     for svc in postgres redis rustfs api worker maintenance web gateway; do
@@ -857,7 +962,7 @@ verify_installation() {
     done
     if [[ -n "$missing" ]]; then
         warn "Compose-Services fehlen/noch nicht oben: ${missing}"
-        info "Debug: pct exec $CT_ID -- docker compose -f $APP_DIR/compose.yaml -p omnara --profile app ps -a"
+        info "Debug: pct exec $CT_ID -- docker compose -f $APP_DIR/compose.yaml -f $APP_DIR/compose.installer.yaml -p omnara --profile app ps -a"
     else
         ok "Compose-Services laufen (postgres, redis, rustfs, api, worker, maintenance, web, gateway)"
     fi
@@ -927,8 +1032,8 @@ print_summary() {
     echo -e "  ${CYAN}Erste Schritte:${NC}"
     echo "  1. ${public_url} im Browser öffnen und 'Sign up' wählen (E-Mail + Passwort)."
     echo "  2. Verifizierungs-Link aus den API-Logs holen (Console-Mail-Driver):"
-    echo "     pct exec ${CT_ID} -- docker compose -f ${APP_DIR}/compose.yaml -p omnara --profile app logs api | grep -A8 'Omnara auth email'"
-    echo "     (oder live: pct exec ${CT_ID} -- docker compose -f ${APP_DIR}/compose.yaml -p omnara --profile app logs -f api)"
+    echo "     pct exec ${CT_ID} -- docker compose -f ${APP_DIR}/compose.yaml -f ${APP_DIR}/compose.installer.yaml -p omnara --profile app logs api | grep -A8 'Omnara auth email'"
+    echo "     (oder live: pct exec ${CT_ID} -- docker compose -f ${APP_DIR}/compose.yaml -f ${APP_DIR}/compose.installer.yaml -p omnara --profile app logs -f api)"
     echo "  3. In der Konsole: Model Provider + Modelle anlegen (eigene Keys:"
     echo "     OpenAI/Anthropic/OpenRouter/Ollama), unter Machines den Daemon"
     echo "     verbinden (omnarad) bzw. Sandbox-Pool nutzen, beides mit dem Projekt teilen."
@@ -939,7 +1044,7 @@ print_summary() {
     echo "  Status:     ${ONE_LINER} --status"
     echo "  Update:     ${ONE_LINER} --update"
     echo "  Deinstall:  ${ONE_LINER} --uninstall"
-    echo "  Stack-Logs: pct exec ${CT_ID} -- docker compose -f ${APP_DIR}/compose.yaml --project-directory ${APP_DIR} -p omnara --profile app logs -f"
+    echo "  Stack-Logs: pct exec ${CT_ID} -- docker compose -f ${APP_DIR}/compose.yaml -f ${APP_DIR}/compose.installer.yaml --project-directory ${APP_DIR} -p omnara --profile app logs -f"
     echo ""
     warn "E-Mail läuft über den Console-Driver (OMNARA_EMAIL_DRIVER=console) und die"
     warn "Public-URL per LAN-HTTP – dafür ist OMNARA_ALLOW_INSECURE_DEV_DEFAULTS=1 gesetzt."
@@ -1133,7 +1238,7 @@ do_status() {
     fi
 
     local ps_out=""
-    ps_out=$(pct exec "$ct_id" -- docker compose -f "$APP_DIR/compose.yaml" --project-directory "$APP_DIR" \
+    ps_out=$(pct exec "$ct_id" -- docker compose -f "$APP_DIR/compose.yaml" -f "$APP_DIR/compose.installer.yaml" --project-directory "$APP_DIR" \
              -p omnara --profile app ps --format '{{.Service}} {{.State}}' 2>/dev/null || true)
     if [[ -n "$ps_out" ]]; then
         info "Stack:     $(echo "$ps_out" | wc -l) Container – $(echo "$ps_out" | awk '{print $1}' | tr '\n' ' ' | sed 's/ $//')"
