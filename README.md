@@ -12,7 +12,7 @@ Event-Log in eigener Postgres-Datenbank betreiben.
 ## Installation (Einzeiler, auf dem Proxmox-Host als root)
 
 ```bash
-bash -c "$(wget --no-cache --no-cookies --header="Cache-Control: no-cache" -qLO - https://raw.githubusercontent.com/HatchetMan111/Omnara-Proxmox/main/install/omnara.sh)"
+bash -c "$(wget --no-cache --no-cookies --header="Cache-Control: no-cache" -qLO - https://raw.githubusercontent.com/HatchetMan111/OmnaraServer/main/install/omnara.sh)"
 ```
 
 > ⚠️ **`--no-cache --no-cookies`** im Einzeiler ist Absicht – ein schlichtes `wget -qLO -`

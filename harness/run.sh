@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
 # =============================================================================
-#  🧪 Omnara-Proxmox – Mock-Harness (kein Proxmox-Host, kein Docker nötig)
+#  🧪 OmnaraServer – Mock-Harness (kein Proxmox-Host, kein Docker nötig)
 #  Testet install/omnara.sh End-to-End gegen gemockte Proxmox-/Docker-Umgebung:
 #   - `unshare -rm` mappt den Harness-User auf root (EUID-Prüfung des Scripts)
 #   - pct/pveam/pvesm/pvesh/qm/curl/uname/sleep als Mocks (Fakebin)
@@ -685,7 +685,7 @@ run_installer_stdin() {
 }
 
 # ══════════════════════════ Statische Checks ═══════════════════════════════
-echo "━━━ Omnara-Proxmox Harness ━━━"
+echo "━━━ OmnaraServer Harness ━━━"
 echo "— Struktur, Syntax, Deploy-Gleichheit"
 TMP_INNER="$MK/extract-inner.sh"
 mkdir -p "$MK/extract-inner-dir"

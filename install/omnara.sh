@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 # =============================================================================
 #  🤖 Omnara – One-Click-Installer (Proxmox VE)
-#  https://github.com/HatchetMan111/Omnara-Proxmox
+#  https://github.com/HatchetMan111/OmnaraServer
 #
 #  Erstellt einen unprivilegierten LXC-Container (Debian 12/13) und installiert
 #  darin Omnara (https://github.com/omnara-ai/omnara, Apache-2.0): die
@@ -26,7 +26,7 @@
 #  http://<CT-IP>:<PORT> gesetzt und bei --update (DHCP-Wechsel) nachgezogen.
 #
 #  Installation (auf dem Proxmox-Host als root):
-#    bash -c "$(wget --no-cache --no-cookies --header="Cache-Control: no-cache" -qLO - https://raw.githubusercontent.com/HatchetMan111/Omnara-Proxmox/main/install/omnara.sh)"
+#    bash -c "$(wget --no-cache --no-cookies --header="Cache-Control: no-cache" -qLO - https://raw.githubusercontent.com/HatchetMan111/OmnaraServer/main/install/omnara.sh)"
 #
 #  Mit Optionen (direkt hinter dem schließenden Anführungszeichen):
 #    ... " --id 210 --memory 4096 --port 8000
@@ -50,7 +50,7 @@ OMNARA_RELEASE="v0.2.41"     # Image-Tag + Git-Tag cluster-<release> (Release 20
 APP_DIR="/opt/omnara"        # Checkout + .env (Docker-Volumes: omnara_*)
 SERVICE_NAME="omnara"
 REPO_OWNER="HatchetMan111"
-REPO_NAME="Omnara-Proxmox"
+REPO_NAME="OmnaraServer"
 REPO_REF="main"
 CT_ID="${CTID:-}"            # leer = automatisch nächste freie ID ab ID_SCAN_START
 ID_SCAN_START=200
@@ -85,7 +85,7 @@ TEMPLATE_VOLID=""
 LOG_FILE="/tmp/${APP_NAME}-installer-$(date +%Y%m%d-%H%M%S).log"
 # Der fertige Einzeiler für Hinweise/Fehlerausgaben – exakt kopierbar (Optionen
 # hinter dem schließenden Anführungszeichen; der Installer erkennt sie via $0-Fallback)
-ONE_LINER='bash -c "$(wget --no-cache --no-cookies --header="Cache-Control: no-cache" -qLO - https://raw.githubusercontent.com/HatchetMan111/Omnara-Proxmox/main/install/omnara.sh)"'
+ONE_LINER='bash -c "$(wget --no-cache --no-cookies --header="Cache-Control: no-cache" -qLO - https://raw.githubusercontent.com/HatchetMan111/OmnaraServer/main/install/omnara.sh)"'
 
 # ── Farben & Logging ───────────────────────────────────────────────────────
 RED='\033[0;31m'; GREEN='\033[0;32m'; YELLOW='\033[1;33m'
