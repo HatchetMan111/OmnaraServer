@@ -313,17 +313,34 @@ host_arch() {
 }
 
 gen_admin_password() {
-    local pw="" i
-    for i in $(seq 1 20); do
-        pw=$(openssl rand -base64 48 2>/dev/null | tr -dc 'A-Za-z0-9!@#%_+=.,-' | cut -c1-24 || true)
-        if (( ${#pw} >= 16 )) \
-           && [[ "$pw" =~ [a-z] ]] && [[ "$pw" =~ [A-Z] ]] \
-           && [[ "$pw" =~ [0-9] ]] && [[ "$pw" =~ [^A-Za-z0-9] ]]; then
-            printf '%s' "$pw"
-            return 0
-        fi
+    local lower='abcdefghjkmnpqrstuvwxyz'
+    local upper='ABCDEFGHJKMNPQRSTUVWXYZ'
+    local digits='23456789'
+    local symbols='!@#%_-='
+    local all="${lower}${upper}${digits}${symbols}"
+    local -a rnd=()
+    local b
+    for b in $(openssl rand 64 2>/dev/null | od -An -tu1); do
+        rnd+=("$b")
     done
-    return 1
+    (( ${#rnd[@]} >= 64 )) || return 1
+    local out="" i=0 idx k s
+    for s in "$lower" "$upper" "$digits" "$symbols"; do
+        idx=$(( rnd[i] % ${#s} )); i=$((i+1))
+        out+="${s:idx:1}"
+    done
+    for ((k=0; k<20; k++)); do
+        idx=$(( rnd[i] % ${#all} )); i=$((i+1))
+        out+="${all:idx:1}"
+    done
+    local -a arr=()
+    for ((k=0; k<${#out}; k++)); do arr+=("${out:k:1}"); done
+    local n=${#arr[@]} tmp j
+    for ((k=n-1; k>0; k--)); do
+        j=$(( rnd[i] % (k+1) )); i=$((i+1))
+        tmp="${arr[$k]}"; arr[$k]="${arr[$j]}"; arr[$j]="$tmp"
+    done
+    printf '%s' "${arr[@]}"
 }
 
 find_free_id() {

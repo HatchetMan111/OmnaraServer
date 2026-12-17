@@ -86,7 +86,8 @@ Alle Optionen: `--help`. Umgebungsvariablen: `CTID CPU RAM DISK SWAP BRIDGE STAT
 STORAGE CT_PASSWORD SSHKEY PORT PUBLIC_URL ADMIN_EMAIL ADMIN_PASSWORD`.
 
 Hinweis zum Admin-Passwort: Ohne `--admin-password` generiert der Installer ein zufälliges
-24-Zeichen-Passwort (Buchstaben, Zahlen, `!@#%_+=.,:@-`). Ein eigenes Passwort muss die
+24-Zeichen-Passwort mit garantiert je einem Klein-/Großbuchstaben, einer Zahl und einem
+Sonderzeichen – aus einem verwechslungssicheren Alphabet (ohne `0/O`, `1/l/I`, `+`). Ein eigenes Passwort muss die
 Omnara-Policy erfüllen: mindestens 12 Zeichen, Klein- **und** Großbuchstabe, Zahl,
 Sonderzeichen, darf die E-Mail-Adresse nicht enthalten. Erlaubte Zeichen für
 `--admin-password`: `A-Z a-z 0-9 !@#%_+=.,:@-` (keine Leerzeichen/Anführungszeichen).
